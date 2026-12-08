@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: water-monitoring-backend
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health/ready
+    envVars:
+      - key: API_DATABASE_URL
+        sync: false
+      - key: SERVICE_TOKEN
+        sync: false
