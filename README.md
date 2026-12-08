@@ -70,7 +70,10 @@ ReDoc, and the OpenAPI schema are disabled.
 
 The root `render.yaml` describes a native Python web service. It installs
 `requirements.txt`, runs `app.main:app` on Render's `$PORT` using the Free
-512 MB web-service plan, and checks `/health/live`. `/health/ready` separately
+512 MB web-service plan, and checks `/health/live`. Render supplies `PORT`
+(default `10000`). The Docker image also binds to `0.0.0.0` and uses `10000`
+when `PORT` is unset; the local PowerShell API launcher remains on
+`127.0.0.1:8000`. `/health/ready` separately
 verifies database connectivity and the read-only role. `.python-version`
 selects Python 3.13. The API does not require
 the ingestion worker, `WORKER_DATABASE_URL`, `DATABASE_URL`, Windows paths, or
