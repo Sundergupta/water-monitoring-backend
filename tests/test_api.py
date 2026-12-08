@@ -1,13 +1,17 @@
 from fastapi.testclient import TestClient
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import APIRoute
+import certifi
 
 from app.config import Settings
 from app.database import create_database_engine
 from app.main import _validate_api_role, app
 from app.config import get_settings
+from app.security.auth import require_service_token
 
 
 def test_python_api_protects_business_routes_when_token_is_missing():
@@ -38,6 +42,28 @@ def test_python_api_rejects_missing_or_invalid_service_tokens():
         app.dependency_overrides.clear()
 
 
+def test_every_private_api_route_requires_the_service_token():
+    private_routes = [
+        route for route in app.routes
+        if isinstance(route, APIRoute) and route.path.startswith("/api/v1/")
+    ]
+
+    assert private_routes
+    for route in private_routes:
+        dependencies = {dependency.call for dependency in route.dependant.dependencies}
+        assert require_service_token in dependencies, route.path
+
+
+def test_production_api_documentation_is_disabled():
+    client = TestClient(app)
+    assert app.docs_url is None
+    assert app.redoc_url is None
+    assert app.openapi_url is None
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+
+
 def test_health_liveness_does_not_depend_on_database():
     response = TestClient(app).get("/health/live")
     assert response.status_code == 200
@@ -55,6 +81,51 @@ def test_api_can_start_without_database_or_worker_configuration():
         assert settings.worker_database_url is None
     finally:
         app.dependency_overrides.clear()
+
+
+def test_render_api_configuration_requires_only_api_url_and_service_token(monkeypatch):
+    monkeypatch.setenv(
+        "API_DATABASE_URL",
+        "postgresql+psycopg://localhost/water?sslmode=verify-full",
+    )
+    monkeypatch.setenv("SERVICE_TOKEN", "test-service-token")
+    for name in (
+        "DATABASE_URL",
+        "WORKER_DATABASE_URL",
+        "LOCAL_ADMIN_USERNAME",
+        "LOCAL_ADMIN_PASSWORD",
+        "SESSION_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.api_database_url is not None
+    assert settings.service_token == "test-service-token"
+    assert settings.database_url is None
+    assert settings.worker_database_url is None
+    assert settings.local_admin_password == ""
+    assert settings.session_secret == ""
+
+    app.dependency_overrides[get_settings] = lambda: settings
+    try:
+        client = TestClient(app)
+        assert client.get("/health/live").status_code == 200
+        assert client.get("/api/v1/devices").status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_postgres_engine_enforces_verify_full_with_certifi_ca():
+    engine = create_database_engine(
+        "postgresql+psycopg://localhost/water?sslmode=disable"
+    )
+    try:
+        assert engine.url.query["sslmode"] == "verify-full"
+        assert engine.url.query["sslrootcert"] == certifi.where()
+        assert Path(certifi.where()).is_file()
+    finally:
+        engine.dispose()
 
 
 def test_api_fails_closed_without_a_separate_read_only_database_url():

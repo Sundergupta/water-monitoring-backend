@@ -13,8 +13,9 @@ from app.security.auth import require_service_token
 app = FastAPI(
     title="Water Monitoring Python API",
     version="1.0.0",
-    docs_url="/docs",
-    openapi_url="/openapi.json",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 app.add_middleware(
     CORSMiddleware,

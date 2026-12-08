@@ -54,23 +54,25 @@ lock. Restart with `.\scripts\start_worker.ps1`. View logs with:
 Get-Content C:\WaterMonitoring\logs\python-reader.log -Wait
 ```
 
-Health and docs:
+Health:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/health/live
 Invoke-RestMethod http://127.0.0.1:8000/health/ready
-Start-Process http://127.0.0.1:8000/docs
 ```
 
 Business API endpoints require the private `SERVICE_TOKEN` in
 `X-Service-Token`. Leave `PYTHON_API_BASE_URL` unset in the dashboard's Vercel
-environment until the Python service has a secure, public endpoint.
+environment until the Python service has a secure, public endpoint. Swagger,
+ReDoc, and the OpenAPI schema are disabled.
 
 ## Render API deployment
 
 The root `render.yaml` describes a native Python web service. It installs
-`requirements.txt`, runs `app.main:app` on Render's `$PORT`, and checks
-`/health/ready`. `.python-version` selects Python 3.13. The API does not require
+`requirements.txt`, runs `app.main:app` on Render's `$PORT` using the Free
+512 MB web-service plan, and checks `/health/live`. `/health/ready` separately
+verifies database connectivity and the read-only role. `.python-version`
+selects Python 3.13. The API does not require
 the ingestion worker, `WORKER_DATABASE_URL`, `DATABASE_URL`, Windows paths, or
 local files to start. Business requests fail closed unless `API_DATABASE_URL`
 and `SERVICE_TOKEN` are configured.
