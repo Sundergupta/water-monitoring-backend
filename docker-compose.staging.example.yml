@@ -1,0 +1,245 @@
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: water-monitoring-backend:staging
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "10000"
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${DB_CA_CERT_HOST_PATH:?Set the PostgreSQL CA certificate path}:/run/secrets/pg-ca.pem:ro
+    environment:
+      API_DATABASE_URL: ${API_DATABASE_URL:?Set a dedicated read-only API database URL}
+      ASSERTION_REPLAY_DATABASE_URL: ${ASSERTION_REPLAY_DATABASE_URL:?Set the restricted replay-role database URL}
+      SERVICE_TOKEN: ${PYTHON_SERVICE_TOKEN:?Set a service token}
+      PYTHON_SCOPE_SECRET: ${PYTHON_SCOPE_SECRET:?Set an independent signing secret}
+    expose:
+      - "10000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:10000/health/ready', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+    networks:
+      - api
+      - api-db
+    logging: *default-logging
+
+  dashboard:
+    build:
+      context: ../dashboard
+      dockerfile: Dockerfile
+    image: water-monitoring-dashboard:staging
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      APP_ORIGIN: ${APP_ORIGIN:?Set the HTTPS staging origin}
+      BACKEND_MODE: python
+      PYTHON_API_BASE_URL: http://api:10000
+      DATABASE_URL: ${DASHBOARD_DATABASE_URL:?Set the tenant-scoped dashboard data and alert-action URL}
+      AUTH_DATABASE_URL: ${AUTH_DATABASE_URL:?Set the restricted authentication database URL}
+      AUTH_RATE_LIMIT_DATABASE_URL: ${AUTH_RATE_LIMIT_DATABASE_URL:?Set the restricted rate-limit database URL}
+      SESSION_SECRET: ${SESSION_SECRET:?Set a unique session secret}
+      PYTHON_SERVICE_TOKEN: ${PYTHON_SERVICE_TOKEN:?Set a service token}
+      PYTHON_SCOPE_SECRET: ${PYTHON_SCOPE_SECRET:?Set an independent signing secret}
+      MULTI_USER_AUTH_ENABLED: "true"
+      AUTH_LEGACY_ADMIN_ENABLED: "false"
+      AUTH_TRUSTED_CLIENT_IP_SECRET: ${AUTH_TRUSTED_CLIENT_IP_SECRET:?Set an ingress signing secret}
+    volumes:
+      - ${DB_CA_CERT_HOST_PATH:?Set the PostgreSQL CA certificate path}:/run/secrets/pg-ca.pem:ro
+    expose:
+      - "3000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/auth/session').then(r => process.exit(r.status >= 500 ? 1 : 0)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+    mem_limit: 768m
+    networks:
+      - dashboard-link
+      - api
+      - dashboard-db
+    logging: *default-logging
+
+  ingestion-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: water-monitoring-backend:staging
+    command: ["python", "scripts/run_worker.py"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:?Set the restricted ingestion-worker database URL}
+      WORKER_LOCK_PATH: /var/lib/water-monitoring/worker.lock
+      AUTHORIZED_TEST_FILENAME: ${AUTHORIZED_TEST_FILENAME:?Set the exact synthetic TEST filename}
+      INGESTION_QUEUE_BACKEND: postgres
+      INGESTION_PIPELINE_MODE: python
+      INGESTION_ENVIRONMENT_ID: staging-synthetic
+      INGESTION_QUEUE_DB: /var/lib/water-monitoring/ingestion_queue.sqlite
+      STATE_DB: /var/lib/water-monitoring/worker.db
+      INGESTION_CHECKPOINT_DIR: /var/lib/water-monitoring/ingestion_checkpoints
+      INCOMING_DIR: /var/lib/water-monitoring/incoming
+      PROCESSED_DIR: /var/lib/water-monitoring/processed
+      FAILED_DIR: /var/lib/water-monitoring/failed
+      RAW_STORAGE_DIR: /var/lib/water-monitoring/raw-archive
+      LOG_DIR: /var/lib/water-monitoring/logs
+      SCAN_INTERVAL_SECONDS: "5"
+      STABLE_FOR_SECONDS: "30"
+      MAX_FILE_BYTES: "52428800"
+    volumes:
+      - ${INGESTION_STATE_HOST_PATH:?Set a durable ingestion state directory}:/var/lib/water-monitoring
+      - ${DB_CA_CERT_HOST_PATH:?Set the PostgreSQL CA certificate path}:/run/secrets/pg-ca.pem:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os; from sqlalchemy import text; from app.database import create_database_engine; engine=create_database_engine(os.environ['WORKER_DATABASE_URL'], principal='ingestion_worker'); connection=engine.connect(); healthy=connection.execute(text(\"SELECT EXISTS (SELECT 1 FROM public.ingestion_worker_heartbeats WHERE state='running' AND last_seen_at >= clock_timestamp() - INTERVAL '90 seconds')\")).scalar_one(); connection.close(); engine.dispose(); assert healthy"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+    mem_limit: 384m
+    networks:
+      - ingestion-db
+    logging: *default-logging
+
+  alert-evaluator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: water-monitoring-backend:staging
+    command:
+      - python
+      - scripts/run_alert_evaluator.py
+      - --interval-seconds
+      - ${ALERT_EVALUATION_INTERVAL_SECONDS:-5}
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${DB_CA_CERT_HOST_PATH:?Set the PostgreSQL CA certificate path}:/run/secrets/pg-ca.pem:ro
+    environment:
+      ALERT_DATABASE_URL: ${ALERT_DATABASE_URL:?Set the dedicated alert evaluator database URL}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, socket; from sqlalchemy import text; from app.database import create_database_engine; engine=create_database_engine(os.environ['ALERT_DATABASE_URL'], principal='alert_evaluator'); connection=engine.connect(); prefix='alert-evaluator-' + socket.gethostname() + '-%'; healthy=connection.execute(text(\"SELECT EXISTS (SELECT 1 FROM public.alert_evaluator_heartbeats WHERE worker_id LIKE :prefix AND state='running' AND last_seen_at >= clock_timestamp() - INTERVAL '90 seconds')\"), {'prefix': prefix}).scalar_one(); connection.close(); engine.dispose(); assert healthy"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+    mem_limit: 256m
+    networks:
+      - alert-db
+    logging: *default-logging
+
+  trusted-ingress:
+    build:
+      context: ../dashboard
+      dockerfile: Dockerfile
+    image: water-monitoring-dashboard:staging
+    command: ["node", "trusted-ingress.mjs"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      AUTH_TRUSTED_CLIENT_IP_SECRET: ${AUTH_TRUSTED_CLIENT_IP_SECRET:?Set an ingress signing secret}
+      TRUSTED_INGRESS_PORT: "3100"
+    expose:
+      - "3100"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3100/health/live').then(r => process.exit(r.status === 204 ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    mem_limit: 128m
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    networks:
+      - edge
+      - dashboard-link
+    logging: *default-logging
+
+  https-proxy:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    stop_grace_period: 20s
+    depends_on:
+      trusted-ingress:
+        condition: service_healthy
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx-staging.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_HOST_PATH:?Set a host path to the TLS certificate}:/etc/nginx/tls/fullchain.pem:ro
+      - ${TLS_KEY_HOST_PATH:?Set a host path to the TLS private key}:/etc/nginx/tls/privkey.pem:ro
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    mem_limit: 128m
+    networks:
+      - edge
+    logging: *default-logging
+
+networks:
+  edge:
+  dashboard-link:
+    internal: true
+  api:
+    internal: true
+  dashboard-db:
+  api-db:
+  ingestion-db:
+  alert-db:

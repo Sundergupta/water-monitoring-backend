@@ -1,13 +1,30 @@
 from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
+from collections import deque
+from math import ceil
+from threading import Lock
+from time import monotonic, perf_counter
 from zoneinfo import ZoneInfo
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from starlette.responses import Response
 
 from app.config import Settings, get_settings
 from app.database import create_database_engine
-from app.security.auth import require_service_token
+from app.security.auth import dispose_assertion_replay_engines, require_service_token
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        engines = globals().pop("_api_engines", {})
+        for engine in engines.values():
+            engine.dispose()
+        dispose_assertion_replay_engines()
 
 
 app = FastAPI(
@@ -16,7 +33,27 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=lifespan,
 )
+MAX_GRAPHICAL_POINTS = 8000
+_api_request_samples: deque[tuple[float, int, float]] = deque(maxlen=10000)
+_api_request_samples_lock = Lock()
+
+
+@app.middleware("http")
+async def collect_api_request_metrics(request: Request, call_next):
+    started = perf_counter()
+    status_code = 500
+    try:
+        response: Response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        elapsed_ms = (perf_counter() - started) * 1000
+        with _api_request_samples_lock:
+            _api_request_samples.append((monotonic(), status_code, elapsed_ms))
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[],
@@ -28,6 +65,27 @@ app.add_middleware(
 
 def _validate_api_role(engine: Engine) -> None:
     with engine.connect() as connection:
+        missing_tables = connection.execute(text("""
+            SELECT required.name
+            FROM (VALUES
+                ('public.devices'),
+                ('public.readings'),
+                ('public.uploaded_files'),
+                ('public.raw_files'),
+                ('public.ingestion_outbox'),
+                ('public.ingestion_worker_heartbeats')
+            ) AS required(name)
+            WHERE to_regclass(required.name) IS NULL
+        """)).scalars().all()
+        if missing_tables:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Required database tables are missing: "
+                    + ", ".join(missing_tables)
+                    + "; run Alembic migrations."
+                ),
+            )
         permissions = connection.execute(text("""
             SELECT r.rolsuper AS superuser,
                    r.rolcreatedb AS create_database,
@@ -83,6 +141,66 @@ def _validate_api_role(engine: Engine) -> None:
                     status_code=503,
                     detail="API uploaded-file role must be read-only",
                 )
+        protected_selects = connection.execute(text("""
+            SELECT
+                has_column_privilege('public.raw_files', 'processing_status', 'SELECT')
+                    AND has_column_privilege('public.raw_files', 'processed_at', 'SELECT')
+                    AS raw_files_select,
+                has_any_column_privilege('public.raw_files', 'INSERT')
+                    OR has_table_privilege('public.raw_files', 'INSERT')
+                    OR has_table_privilege('public.raw_files', 'UPDATE')
+                    OR has_table_privilege('public.raw_files', 'DELETE')
+                    OR has_table_privilege('public.raw_files', 'TRUNCATE')
+                    OR has_any_column_privilege('public.raw_files', 'UPDATE')
+                    AS raw_files_write,
+                has_column_privilege('public.ingestion_outbox', 'state', 'SELECT')
+                    AND has_column_privilege('public.ingestion_outbox', 'attempts', 'SELECT')
+                    AND has_column_privilege('public.ingestion_outbox', 'available_at', 'SELECT')
+                    AND has_column_privilege('public.ingestion_outbox', 'created_at', 'SELECT')
+                    AND has_column_privilege('public.ingestion_outbox', 'lease_owner', 'SELECT')
+                    AND has_column_privilege('public.ingestion_outbox', 'lease_until', 'SELECT')
+                    AS outbox_metrics_select,
+                has_any_column_privilege('public.ingestion_outbox', 'INSERT')
+                    OR has_table_privilege('public.ingestion_outbox', 'INSERT')
+                    OR has_table_privilege('public.ingestion_outbox', 'UPDATE')
+                    OR has_table_privilege('public.ingestion_outbox', 'DELETE')
+                    OR has_table_privilege('public.ingestion_outbox', 'TRUNCATE')
+                    OR has_any_column_privilege('public.ingestion_outbox', 'UPDATE')
+                    AS outbox_write,
+                has_column_privilege('public.ingestion_worker_heartbeats', 'state', 'SELECT')
+                    AND has_column_privilege('public.ingestion_worker_heartbeats', 'last_seen_at', 'SELECT')
+                    AS worker_health_select,
+                has_any_column_privilege('public.ingestion_worker_heartbeats', 'INSERT')
+                    OR has_table_privilege('public.ingestion_worker_heartbeats', 'INSERT')
+                    OR has_table_privilege('public.ingestion_worker_heartbeats', 'UPDATE')
+                    OR has_table_privilege('public.ingestion_worker_heartbeats', 'DELETE')
+                    OR has_table_privilege('public.ingestion_worker_heartbeats', 'TRUNCATE')
+                    OR has_any_column_privilege('public.ingestion_worker_heartbeats', 'UPDATE')
+                    AS worker_health_write
+        """)).one()
+        if not protected_selects[0] or protected_selects[1] or \
+                not protected_selects[2] or protected_selects[3] or \
+                not protected_selects[4] or protected_selects[5]:
+            raise HTTPException(
+                status_code=503,
+                detail="API metrics role must have limited read-only ingestion-metric grants",
+            )
+
+
+def _create_api_engine_cached(database_url: str) -> Engine:
+    cached = globals().get("_api_engines", {})
+    engine = cached.get(database_url)
+    if engine is not None:
+        return engine
+    engine = create_database_engine(database_url, principal="trusted_service")
+    try:
+        _validate_api_role(engine)
+    except Exception:
+        engine.dispose()
+        raise
+    cached[database_url] = engine
+    globals()["_api_engines"] = cached
+    return engine
 
 
 def _create_api_engine(settings: Settings) -> Engine:
@@ -91,13 +209,7 @@ def _create_api_engine(settings: Settings) -> Engine:
             status_code=503,
             detail="Read-only API_DATABASE_URL is not configured",
         )
-    engine = create_database_engine(settings.api_database_url)
-    try:
-        _validate_api_role(engine)
-    except Exception:
-        engine.dispose()
-        raise
-    return engine
+    return _create_api_engine_cached(settings.api_database_url)
 
 
 @app.get("/health/live")
@@ -107,13 +219,150 @@ def live():
 
 @app.get("/health/ready")
 def ready(settings: Settings = Depends(get_settings)):
-    engine = _create_api_engine(settings)
     try:
+        engine = _create_api_engine(settings)
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
         return {"status": "ready"}
+    except HTTPException:
+        raise
     except Exception as error:
-        raise HTTPException(status_code=503, detail="Database unavailable") from error
+        raise HTTPException(
+            status_code=503,
+            detail="Database unavailable or schema validation failed",
+        ) from error
+
+
+@app.get("/api/v1/metrics")
+def ingestion_metrics(
+    settings: Settings = Depends(get_settings),
+    _=Depends(require_service_token),
+):
+    engine = _create_api_engine(settings)
+    with engine.connect() as connection:
+        outbox_exists = connection.execute(
+            text("SELECT to_regclass('public.ingestion_outbox')")
+        ).scalar()
+        if outbox_exists:
+            states = connection.execute(text("""
+                SELECT state, count(*) FROM public.ingestion_outbox GROUP BY state
+            """)).all()
+            backlog = connection.execute(text("""
+                SELECT count(*) FROM public.ingestion_outbox
+                WHERE state='ready' AND available_at <= now()
+            """)).scalar_one()
+            oldest = connection.execute(text("""
+                SELECT COALESCE(extract(epoch FROM now()-min(created_at)),0)
+                FROM public.ingestion_outbox
+                WHERE state IN ('ready','processing')
+            """)).scalar_one()
+        else:
+            states = []
+            backlog = 0
+            oldest = 0
+        raw_files = connection.execute(text("""
+            SELECT count(*) FILTER (WHERE processing_status IN ('failed', 'failed_too_large')) AS failed,
+                   max(processed_at) FILTER (WHERE processing_status = 'processed') AS last_processed_at
+            FROM public.raw_files
+        """)).mappings().one()
+        uploaded_files = connection.execute(text("""
+            SELECT count(*) FILTER (WHERE processing_status = 'failed') AS failed,
+                   max(processed_at) FILTER (WHERE processing_status = 'processed') AS last_processed_at
+            FROM public.uploaded_files
+        """)).mappings().one()
+        active_workers = connection.execute(text("""
+            SELECT count(DISTINCT lease_owner)
+            FROM public.ingestion_outbox
+            WHERE state='processing' AND lease_until > clock_timestamp()
+        """)).scalar_one() if outbox_exists else 0
+        worker_health = connection.execute(text("""
+            SELECT count(*) FILTER (
+                       WHERE state='running'
+                         AND last_seen_at >= clock_timestamp() - INTERVAL '60 seconds'
+                   ) AS active_count,
+                   max(last_seen_at) AS latest_heartbeat_at
+            FROM public.ingestion_worker_heartbeats
+        """)).mappings().one()
+        connection_usage = connection.execute(text("""
+            SELECT count(*) FILTER (WHERE state = 'active') AS active,
+                   count(*) AS total,
+                   (SELECT setting::integer FROM pg_settings WHERE name='max_connections') AS maximum
+            FROM pg_stat_activity
+            WHERE datname=current_database()
+        """)).mappings().one()
+        freshness = connection.execute(text("""
+            SELECT
+                (SELECT count(*) FROM public.devices) AS devices,
+                (SELECT count(DISTINCT device_id)
+                 FROM public.readings
+                 WHERE recorded_at >= clock_timestamp() - INTERVAL '30 minutes')
+                    AS fresh_devices,
+                (SELECT max(recorded_at) FROM public.readings) AS latest_reading_at
+        """)).mappings().one()
+        attempts = connection.execute(text("""
+            SELECT COALESCE(sum(attempts), 0) AS retry_attempts,
+                   count(*) FILTER (WHERE attempts > 1) AS retried_messages
+            FROM public.ingestion_outbox
+        """)).mappings().one() if outbox_exists else {"retry_attempts": 0, "retried_messages": 0}
+
+    sample_cutoff = monotonic() - 300
+    with _api_request_samples_lock:
+        recent_samples = [sample for sample in _api_request_samples if sample[0] >= sample_cutoff]
+    latencies = sorted(sample[2] for sample in recent_samples)
+    sample_count = len(recent_samples)
+    api_errors = sum(1 for sample in recent_samples if sample[1] >= 500)
+    latency_metrics = {
+        "window_seconds": 300,
+        "sample_count": sample_count,
+        "error_count": api_errors,
+        "error_rate": (api_errors / sample_count) if sample_count else 0.0,
+        "latency_ms_avg": (sum(latencies) / sample_count) if sample_count else 0.0,
+        "latency_ms_p95": latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))]
+            if latencies else 0.0,
+    }
+    return {
+        "queue": {
+            state: int(count) for state, count in states
+        } | {
+            "ready_backlog": int(backlog),
+            "oldest_backlog_seconds": int(oldest),
+            "retry_attempts": int(attempts["retry_attempts"]),
+            "retried_messages": int(attempts["retried_messages"]),
+            "dead_letter": int(dict(states).get("dead_letter", 0)),
+            "active_workers": int(active_workers),
+        },
+        "worker": {
+            "active_count": int(worker_health["active_count"]),
+            "last_heartbeat_at": worker_health["latest_heartbeat_at"],
+            "stale_after_seconds": 60,
+        },
+        "ingestion": {
+            "failed_files": int(raw_files["failed"] or 0) + int(uploaded_files["failed"] or 0),
+            "last_successful_at": max(
+                (value for value in (
+                    raw_files["last_processed_at"],
+                    uploaded_files["last_processed_at"],
+                ) if value is not None),
+                default=None,
+            ),
+        },
+        "device_freshness": {
+            "device_count": int(freshness["devices"]),
+            "stale_device_count": max(
+                0,
+                int(freshness["devices"]) - int(freshness["fresh_devices"]),
+            ),
+            "stale_after_seconds": 1800,
+            "latest_reading_at": freshness["latest_reading_at"],
+        },
+        "database": {
+            "active_connections": int(connection_usage["active"]),
+            "connections": int(connection_usage["total"]),
+            "max_connections": int(connection_usage["maximum"]),
+        },
+        "api": latency_metrics,
+        "cloudwatch": {"namespace": "WaterMonitoring/SCADA", "export_configured": False},
+    }
 
 
 @app.get("/api/v1/devices")
@@ -186,16 +435,18 @@ def latest(settings: Settings = Depends(get_settings), _=Depends(require_service
     engine = _create_api_engine(settings)
     with engine.connect() as connection:
         rows = connection.execute(text("""
-            WITH latest AS (
-                SELECT DISTINCT ON (device_id) *
-                FROM public.readings
-                ORDER BY device_id, recorded_at DESC
-            )
             SELECT d.device_id, d.device_name, d.location,
                    l.recorded_at, l.received_at, l.flow_rate, l.total_volume,
                    l.flow_unit, l.volume_unit, l.status, l.source_type
             FROM public.devices d
-            LEFT JOIN latest l ON l.device_id=d.device_id
+            LEFT JOIN LATERAL (
+                SELECT r.recorded_at, r.received_at, r.flow_rate, r.total_volume,
+                       r.flow_unit, r.volume_unit, r.status, r.source_type
+                FROM public.readings r
+                WHERE r.device_id=d.device_id
+                ORDER BY r.recorded_at DESC, r.id DESC
+                LIMIT 1
+            ) l ON true
             ORDER BY d.device_name, d.device_id
         """)).mappings().all()
     return [dict(row) for row in rows]
@@ -210,11 +461,6 @@ def dashboard(
     engine = _create_api_engine(settings)
     with engine.connect() as connection:
         rows = connection.execute(text("""
-            WITH latest AS (
-                SELECT DISTINCT ON (device_id) *
-                FROM public.readings
-                ORDER BY device_id, recorded_at DESC
-            )
             SELECT d.device_id, d.device_name, d.location,
                    l.recorded_at, l.received_at, l.flow_rate, l.total_volume,
                    l.flow_unit, l.volume_unit, l.status, l.source_type,
@@ -225,7 +471,14 @@ def dashboard(
                      ELSE 'communication_issue'
                    END AS communication_status
             FROM public.devices d
-            LEFT JOIN latest l ON l.device_id=d.device_id
+            LEFT JOIN LATERAL (
+                SELECT r.recorded_at, r.received_at, r.flow_rate, r.total_volume,
+                       r.flow_unit, r.volume_unit, r.status, r.source_type
+                FROM public.readings r
+                WHERE r.device_id=d.device_id
+                ORDER BY r.recorded_at DESC, r.id DESC
+                LIMIT 1
+            ) l ON true
             ORDER BY d.device_name,d.device_id
         """), {"timeout": timeout_minutes}).mappings().all()
     devices = [dict(row) for row in rows]
@@ -516,14 +769,62 @@ def graphical_report(
         params["device_id"] = device_id
     engine = _create_api_engine(settings)
     with engine.connect() as connection:
+        series_count = connection.execute(text("""
+            SELECT count(*) FROM (
+                SELECT device_id, source_type, flow_unit, volume_unit
+                FROM public.readings
+                WHERE """ + " AND ".join(where) + """
+                GROUP BY device_id, source_type, flow_unit, volume_unit
+            ) AS series
+        """), params).scalar_one()
+        if series_count > MAX_GRAPHICAL_POINTS:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "Graphical report contains too many device/unit series; "
+                    "select a device or narrow the filters."
+                ),
+            )
+        range_seconds = max(1, ceil((end - start).total_seconds()) + 1)
+        target_buckets = max(
+            1,
+            MAX_GRAPHICAL_POINTS // max(1, int(series_count)),
+        )
+        bucket_seconds = max(60, ceil(range_seconds / target_buckets))
         rows = connection.execute(text("""
-            SELECT device_id, recorded_at, flow_rate, total_volume,
-                   flow_unit, volume_unit, status, source_type
+            SELECT date_bin(
+                       make_interval(secs => :bucket_seconds),
+                       recorded_at,
+                       :start
+                   ) AS recorded_at,
+                   device_id,
+                   avg(flow_rate) AS flow_rate,
+                   (array_agg(total_volume ORDER BY recorded_at DESC, id DESC)
+                       FILTER (WHERE total_volume IS NOT NULL))[1] AS total_volume,
+                   flow_unit,
+                   volume_unit,
+                   (array_agg(status ORDER BY recorded_at DESC, id DESC))[1] AS status,
+                   source_type
             FROM public.readings
             WHERE """ + " AND ".join(where) + """
-            ORDER BY recorded_at ASC
-        """), params).mappings().all()
-    return {"rows": [dict(row) for row in rows]}
+            GROUP BY date_bin(
+                         make_interval(secs => :bucket_seconds),
+                         recorded_at,
+                         :start
+                     ),
+                     device_id, source_type, flow_unit, volume_unit
+            ORDER BY recorded_at, device_id, source_type
+        """), {**params, "bucket_seconds": bucket_seconds}).mappings().all()
+    return {
+        "rows": [dict(row) for row in rows],
+        "aggregation": (
+            "Flow rate is averaged and cumulative volume uses the last observation "
+            "in each time bucket."
+        ),
+        "bucketSeconds": bucket_seconds,
+        "seriesCount": int(series_count),
+        "pointLimit": MAX_GRAPHICAL_POINTS,
+    }
 
 
 @app.get("/api/v1/reports/consumption")

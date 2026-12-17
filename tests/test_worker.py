@@ -1,9 +1,12 @@
 import logging
+import os
 import subprocess
 import sys
+import uuid
+from urllib.parse import urlsplit
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from app.config import _default_data_root
 from app.config import Settings
@@ -32,8 +35,17 @@ def test_default_data_root_is_linux_compatible():
 
 
 def test_worker_role_guard_rejects_the_existing_broad_database_role():
-    settings = Settings()
-    engine = create_database_engine(settings.database_url)
+    database_url = os.environ.get("DATABASE_URL", "")
+    parts = urlsplit(database_url)
+    if (
+        parts.hostname != "127.0.0.1"
+        or parts.port != 55432
+        or parts.path.lstrip("/") != "water_monitoring_test"
+        or parts.username != "wm_test"
+    ):
+        pytest.skip("Requires the explicit isolated PostgreSQL test database")
+    settings = Settings(_env_file=None, database_url=database_url)
+    engine = create_database_engine(settings.database_url, principal="ingestion_worker")
     try:
         with pytest.raises(RuntimeError, match="failed restricted-permission checks"):
             validate_worker_role(engine)
@@ -51,6 +63,7 @@ def test_worker_fails_closed_without_exact_allowlist(tmp_path):
         encoding="utf-8",
     )
     settings = Settings(
+        _env_file=None,
         database_url="sqlite:///unused.sqlite",
         incoming_dir=incoming,
         processed_dir=tmp_path / "processed",
@@ -73,6 +86,58 @@ def test_worker_fails_closed_without_exact_allowlist(tmp_path):
     assert not (settings.processed_dir / path.name).exists()
 
 
+def test_worker_heartbeat_records_running_and_stopped_state(tmp_path):
+    database_url = os.environ.get("DATABASE_URL", "")
+    parts = urlsplit(database_url)
+    if (
+        parts.hostname != "127.0.0.1"
+        or parts.port != 55432
+        or parts.path.lstrip("/") != "water_monitoring_test"
+        or parts.username != "wm_test"
+    ):
+        pytest.skip("Requires the explicit isolated PostgreSQL test database")
+    engine = create_database_engine(database_url)
+    reader = UniversalFileReader(
+        Settings(
+            _env_file=None,
+            database_url=database_url,
+            incoming_dir=tmp_path / "incoming",
+            processed_dir=tmp_path / "processed",
+            failed_dir=tmp_path / "failed",
+            log_dir=tmp_path / "logs",
+            state_db=tmp_path / "state.sqlite",
+            shutdown_marker=tmp_path / "shutdown",
+        ),
+        engine,
+        logging.getLogger("test"),
+    )
+    reader.worker_id = f"test-heartbeat-{uuid.uuid4()}"
+    try:
+        reader._record_worker_heartbeat("running", force=True)
+        with engine.connect() as connection:
+            running = connection.execute(
+                text("SELECT state, stopped_at FROM public.ingestion_worker_heartbeats WHERE worker_id=:id"),
+                {"id": reader.worker_id},
+            ).one()
+        assert running == ("running", None)
+
+        reader._record_worker_heartbeat("stopped", force=True)
+        with engine.connect() as connection:
+            stopped = connection.execute(
+                text("SELECT state, stopped_at FROM public.ingestion_worker_heartbeats WHERE worker_id=:id"),
+                {"id": reader.worker_id},
+            ).one()
+        assert stopped.state == "stopped"
+        assert stopped.stopped_at is not None
+    finally:
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM public.ingestion_worker_heartbeats WHERE worker_id=:id"),
+                {"id": reader.worker_id},
+            )
+        engine.dispose()
+
+
 def test_second_independent_reader_cannot_acquire_os_lock(tmp_path):
     lock_path = tmp_path / ".worker.lock"
     lock_handle = acquire_lock(lock_path)
@@ -91,5 +156,15 @@ def test_second_independent_reader_cannot_acquire_os_lock(tmp_path):
         )
         assert result.returncode != 0
         assert "Another Python reader instance holds the worker lock" in result.stderr
+    finally:
+        release_lock(lock_handle)
+
+
+def test_worker_lock_uses_configured_writable_path(tmp_path, monkeypatch):
+    lock_path = tmp_path / "worker.lock"
+    monkeypatch.setenv("WORKER_LOCK_PATH", str(lock_path))
+    lock_handle = acquire_lock()
+    try:
+        assert lock_path.is_file()
     finally:
         release_lock(lock_handle)

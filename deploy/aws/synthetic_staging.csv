@@ -1,0 +1,2 @@
+device_id,timestamp,flow_rate,total_volume,status,flow_unit,volume_unit
+STAGING_SYNTHETIC_001,2026-12-17T00:00:00Z,1.25,100.00,U,synthetic_flow_unit,synthetic_volume_unit

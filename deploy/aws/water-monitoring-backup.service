@@ -1,0 +1,16 @@
+[Unit]
+Description=Back up staging PostgreSQL and raw CSV archive to private S3
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/water-monitoring/backup.env
+ExecStart=/usr/local/lib/water-monitoring/staging_backup.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/srv/water-monitoring/ingestion-state/raw-archive
+ReadWritePaths=/var/lib/water-monitoring/backups

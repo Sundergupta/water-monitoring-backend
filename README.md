@@ -19,6 +19,15 @@ copy credentials into source control. The worker does not process files unless
 `AUTHORIZED_TEST_FILENAME` matches one exact incoming filename. Historical
 import is not enabled.
 
+The continuous alert evaluator uses a separate restricted `ALERT_DATABASE_URL`;
+provision its read-only sensor/rule access and alert-state writes with
+`scripts\alert_evaluator_role.sql`. Do not reuse the API, ingestion, replay, or
+login-rate-limit database credential for this worker. Keep evaluation rules
+disabled until their units, bounds, and operational owners are explicitly
+approved. Its database heartbeat is useful for service health, but cannot
+report a database outage while the database itself is unreachable; configure
+an independent host/service monitor for that failure mode.
+
 ## Start and stop
 
 Start the API in a PowerShell window:
@@ -39,6 +48,17 @@ The worker holds an OS-level lock for its whole lifetime. A second independent
 worker exits without scanning. The Windows Python launcher may show a parent
 and child process; use the lock check, not PID count, to check for a second
 logical worker.
+
+Run the alert evaluator as a separate continuously supervised process only
+after `ALERT_DATABASE_URL` and its restricted role are configured:
+
+```powershell
+Set-Location C:\WaterMonitoring\backend
+.\.venv\Scripts\python.exe .\scripts\run_alert_evaluator.py --interval-seconds 5
+```
+
+Give it an independent service/task identity and restart policy. Do not rely on
+the database heartbeat as the sole monitor for a process or database outage.
 
 Stop gracefully from another PowerShell window:
 
@@ -62,8 +82,14 @@ Invoke-RestMethod http://127.0.0.1:8000/health/ready
 ```
 
 Business API endpoints require the private `SERVICE_TOKEN` in
-`X-Service-Token`. Leave `PYTHON_API_BASE_URL` unset in the dashboard's Vercel
-environment until the Python service has a secure, public endpoint. Swagger,
+`X-Service-Token` and a short-lived Super Admin scope signature. Provision a
+separate `PYTHON_SCOPE_SECRET` (minimum 32 characters) only in the dashboard
+server and Python API environments; do not use the service token as the HMAC
+key. Calls with a valid service token but no valid signed scope are rejected.
+The signed assertion is issued only after the dashboard validates a
+database-backed or controlled legacy Super Admin session. Leave
+`PYTHON_API_BASE_URL` unset in the dashboard's Vercel environment until the
+Python service has a secure, reachable endpoint. Swagger,
 ReDoc, and the OpenAPI schema are disabled.
 
 ## Render API deployment
@@ -87,6 +113,17 @@ Set these Render environment variables in the service dashboard:
   using `sslmode=verify-full` and Certifi.
 - `SERVICE_TOKEN`: high-entropy private token sent by trusted API clients in
   `X-Service-Token`; never put it in this repository or frontend source.
+- `PYTHON_SCOPE_SECRET`: independent random HMAC key, at least 32 characters,
+  shared only with the dashboard server that signs short-lived Super Admin
+  assertions. It is not a user credential and must never be exposed to browsers.
+- `ASSERTION_REPLAY_DATABASE_URL`: PostgreSQL URL for the dedicated internal
+  assertion replay table. It must point to the same database and migration state
+  as the API and use the restricted `wm_python_replay_login` credential.
+  Provision its group and login roles with `scripts/assertion_replay_role.sql`,
+  then set the login password out of band. Requests fail closed when replay
+  verification is unavailable. The replay table has a 100,000-record hard
+  capacity and removes expired rows in bounded batches; capacity exhaustion
+  fails closed until cleanup has freed storage.
 
 `PORT` is supplied by Render. Do not set `DATABASE_URL` or
 `WORKER_DATABASE_URL` for the API service. Keep the existing Vercel routes
@@ -120,19 +157,73 @@ Remove the task from elevated PowerShell:
 & 'C:\WaterMonitoring\backend\scripts\register_worker_task.ps1' -Unregister
 ```
 
-## Tests and migration
+## Tests and database initialization
 
 ```powershell
 Set-Location C:\WaterMonitoring\backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\scripts\initialize_postgres_test.ps1 -DatabaseName water_monitoring_test
+$env:DATABASE_URL = "postgresql+psycopg://wm_test:wm_test_only_change_me@127.0.0.1:55432/water_monitoring_test?sslmode=disable"
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The additive Alembic revision supports a `historical` source type, reading row
-provenance and database-backed registration of unsupported uploads. It was
-tested against an isolated SQLite fixture; it has **not** been applied to Neon.
-Do not run `alembic upgrade head` against production until a Neon test branch or
-isolated PostgreSQL database has validated that exact revision and explicit
-approval is given.
+The production image and Render service install only `requirements.txt`;
+test-only tools are listed in `requirements-dev.txt`.
+
+The database bootstrap test can also run against a dedicated native PostgreSQL
+17 test cluster without Docker. Set `DATABASE_URL` to
+`water_monitoring_test` and `BOOTSTRAP_TEST_DATABASE_URL` to
+`water_monitoring_closure_test`; both must use `wm_test` on
+`127.0.0.1:55432`. The test creates uniquely named empty, bootstrap, and restore
+databases, applies Alembic migrations to the generated databases, then uses
+`pg_dump`, `pg_restore`, and `psql` to verify a synthetic backup and restore.
+Only generated databases are dropped. Set `BACKUP_RESTORE_EVIDENCE_DIR` to a
+local evidence directory to retain the custom-format backup and sanitized
+verification summary. The backup test covers database state, not the raw-file
+archive, application configuration, secrets, or cloud infrastructure.
+
+Alembic is the authoritative database schema workflow. A fresh PostgreSQL 17
+database is initialized in revision order by
+`.\scripts\initialize_postgres_test.ps1`; see `migrations\README.md` for the
+tables, compatibility behavior, runtime role prerequisites, and experimental
+SQL files that are intentionally outside the migration chain. Never point
+these local commands at Neon or another production database.
+
+Distributed PostgreSQL ingestion checkpoints are persisted in
+`public.ingestion_checkpoints` in the same transaction as each committed
+Checkpoint invariant: `last_committed_row` is the greatest contiguous input
+row position verified against durable reading values during the current replay.
+Every replay first resets that position to zero, then advances it in the same
+transaction as each chunk's reading merge. It is progress evidence only and is
+never used to skip source rows. `inserted_readings` is the current durable
+count attributed to that raw-file ID, not a row-position proxy. A PostgreSQL
+queue lease is locked and checked before chunk work and checked again before
+commit, fencing stale workers from updating checkpoints or readings. If
+readings are deleted independently, the next replay resets the checkpoint and
+reconstructs from the preserved archived source.
+
+Older local JSON checkpoint files are left untouched and are not consulted by
+the PostgreSQL worker. The Alembic durability revision creates both the
+PostgreSQL queue and checkpoint tables; do not apply the legacy manual scripts
+under `migrations\isolated` after initialization.
+
+The actual-worker benchmark is guarded to accept only the local Docker test
+database (`water_monitoring_test` on `127.0.0.1:55432`, role `wm_test`) and
+requires the 30-second statement timeout. Example:
+
+```powershell
+Set-Location C:\WaterMonitoring\backend
+.\scripts\setup_postgres_test.ps1
+.\.venv\Scripts\python.exe .\scripts\benchmark_actual_workers.py `
+  --workers 1,2,4 --repetitions 3 --rows 100000 --files 100 `
+  --chunk-size 5000
+```
+
+The benchmark verifies reading identities and values, raw-file statuses,
+checkpoints and queue acknowledgements through an independent connection.
+It writes structured results under `backend\data`; a resource preflight and
+256 MiB runtime RAM floor stop runs that exceed local headroom. It is synthetic
+test data only and does not enable live ingestion.
 
 `scripts/runtime_roles.sql` documents the restricted worker-role grants. The
 `wm_python_ingest` role was provisioned for local ingestion; it is not the API

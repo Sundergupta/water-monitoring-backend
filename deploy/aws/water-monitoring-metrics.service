@@ -1,0 +1,14 @@
+[Unit]
+Description=Publish WaterMonitoring staging health metrics to CloudWatch
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/water-monitoring/monitoring.env
+ExecStart=/usr/local/lib/water-monitoring/publish_staging_metrics.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict

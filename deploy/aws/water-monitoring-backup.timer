@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the WaterMonitoring staging backup daily
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+Persistent=true
+RandomizedDelaySec=15min
+Unit=water-monitoring-backup.service
+
+[Install]
+WantedBy=timers.target

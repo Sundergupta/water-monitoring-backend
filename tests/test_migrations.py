@@ -56,7 +56,7 @@ def test_historical_and_upload_migration_preserves_existing_rows(tmp_path, monke
 
     monkeypatch.setenv("DATABASE_URL", url)
     config = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261216_03")
 
     with engine.begin() as connection:
         existing = connection.execute(text("""

@@ -1,0 +1,48 @@
+{
+  "agent": {
+    "metrics_collection_interval": 60,
+    "run_as_user": "root"
+  },
+  "metrics": {
+    "namespace": "WaterMonitoring/Staging/Host",
+    "append_dimensions": {
+      "InstanceId": "${aws:InstanceId}"
+    },
+    "metrics_collected": {
+      "cpu": {
+        "measurement": ["cpu_usage_idle", "cpu_usage_iowait", "cpu_usage_user", "cpu_usage_system"],
+        "totalcpu": true
+      },
+      "disk": {
+        "measurement": ["used_percent", "inodes_free"],
+        "resources": ["/"]
+      },
+      "mem": {
+        "measurement": ["mem_used_percent"]
+      }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/lib/docker/containers/*/*-json.log*",
+            "log_group_name": "/water-monitoring/staging/containers",
+            "log_stream_name": "{instance_id}"
+          },
+          {
+            "file_path": "/srv/water-monitoring/ingestion-state/logs/*.log",
+            "log_group_name": "/water-monitoring/staging/worker",
+            "log_stream_name": "{instance_id}"
+          },
+          {
+            "file_path": "/var/log/water-monitoring/*.log",
+            "log_group_name": "/water-monitoring/staging/host",
+            "log_stream_name": "{instance_id}"
+          }
+        ]
+      }
+    }
+  }
+}
